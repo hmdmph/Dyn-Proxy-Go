@@ -5,227 +5,202 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// responseWriter wraps http.ResponseWriter to capture HTTP status codes for logging.
-// This allows us to monitor response status codes in our structured logs.
-type responseWriter struct {
-	http.ResponseWriter
-	statusCode int // Captured status code
-}
-
-// WriteHeader captures the status code before delegating to the underlying ResponseWriter.
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.statusCode = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
-// createDynamicProxy creates a reverse proxy for the given request host with dynamic SNI.
-// It uses the request domain for both target host and SNI, avoiding loops by using a different port.
-// browserHost is the original Host header from the browser (used for Location header rewriting).
-// If empty, it defaults to requestHost.
-func (ps *ProxyServer) createDynamicProxy(requestHost, browserHost string) *httputil.ReverseProxy {
-	if browserHost == "" {
-		browserHost = requestHost
-	}
-	// Extract just the hostname without port for SNI
-	sniHostname := requestHost
-	if host, _, err := net.SplitHostPort(requestHost); err == nil {
-		sniHostname = host
-	}
-
-	// Use the request domain for the target connection
-	// The key is to use a different port than what the proxy is listening on to avoid loops
-	targetURL := &url.URL{
-		Scheme: ps.config.TargetScheme,
-		Host:   net.JoinHostPort(sniHostname, strconv.Itoa(ps.config.TargetPort)),
-	}
-
-	// Initialize reverse proxy with the dynamic target URL
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-
-	// Configure HTTP transport with dynamic SNI support
-	transport := &http.Transport{
-		// Connection dialer with reasonable timeouts
+// newTransport creates the connection pool used to reach backends. It must be
+// shared between requests: a transport per request never reuses connections.
+func newTransport(skipTLSVerify bool) *http.Transport {
+	return &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second, // Connection timeout
-			KeepAlive: 30 * time.Second, // Keep-alive probe interval
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		// ServerName is left empty so that SNI follows each target's hostname.
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: skipTLSVerify},
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
 
-		// TLS configuration with dynamic SNI support
-		TLSClientConfig: &tls.Config{
-			ServerName:         sniHostname,             // SNI hostname from request domain
-			InsecureSkipVerify: ps.config.SkipTLSVerify, // Certificate verification setting
+// upstream describes where and how to forward a request.
+type upstream struct {
+	target       *url.URL
+	prefix       string // Path prefix that was stripped from the request, if any
+	preserveHost bool   // Send the client's Host header instead of the target's
+	transport    http.RoundTripper
+}
+
+// proxyTo returns a handler that forwards requests to the upstream.
+func (ps *ProxyServer) proxyTo(up upstream) http.Handler {
+	proxy := &httputil.ReverseProxy{
+		Transport: up.transport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(up.target)
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery // Forward the query untouched
+			if up.preserveHost {
+				pr.Out.Host = pr.In.Host
+			}
+			ps.setForwardedHeaders(pr)
+			if up.prefix != "" {
+				pr.Out.Header.Set("X-Forwarded-Prefix", up.prefix)
+			}
 		},
-
-		// Connection pool settings for performance
-		MaxIdleConns:          100,              // Maximum idle connections across all hosts
-		IdleConnTimeout:       90 * time.Second, // How long idle connections are kept
-		TLSHandshakeTimeout:   10 * time.Second, // TLS handshake timeout
-		ExpectContinueTimeout: 1 * time.Second,  // Time to wait for 100-continue response
-	}
-
-	proxy.Transport = transport
-
-	// Configure custom request director for detailed logging and header management
-	originalDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		// Apply default director behavior first
-		originalDirector(req)
-
-		// Skip verbose logging for health checks to reduce log noise
-		isHealthCheck := req.URL.Path == "/health"
-
-		// Collect header information for logging (skip for health checks)
-		if !isHealthCheck {
-			headerCount := len(req.Header)
-			headerNames := make([]string, 0, headerCount)
-			for name := range req.Header {
-				headerNames = append(headerNames, name)
-			}
-
-			// Log detailed request information (debug level)
-			ps.logger.Debug("Proxying request",
-				"method", req.Method,
-				"url", req.URL.String(),
-				"remote_addr", req.RemoteAddr,
-				"user_agent", req.Header.Get("User-Agent"),
-				"target_host", targetURL.Host,
-				"sni_hostname", sniHostname,
-				"request_host", requestHost,
-				"header_count", headerCount,
-				"headers", headerNames,
-			)
-		}
-
-		// Preserve the original Host header from the request
-		// The backend server should see the original requested hostname
-		req.Host = requestHost
-
-		// Log authentication and session information (debug level, skip for health checks)
-		if !isHealthCheck {
-			if auth := req.Header.Get("Authorization"); auth != "" {
-				ps.logger.Debug("Forwarding Authorization header", "auth_type", strings.Split(auth, " ")[0])
-			}
-			if cookie := req.Header.Get("Cookie"); cookie != "" {
-				ps.logger.Debug("Forwarding Cookie header", "cookie_count", len(strings.Split(cookie, ";")))
-			}
-		}
-	}
-
-	// Configure response modifier to rewrite redirect Location headers
-	// so the browser stays on the proxy instead of following redirects to the backend
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		if resp != nil {
-			// Log redirect responses for debugging
-			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-				ps.logger.Info("Redirect response from backend",
-					"status_code", resp.StatusCode,
-					"location", resp.Header.Get("Location"),
-					"backend_host", sniHostname,
-					"browser_host", browserHost,
-				)
-			}
-
-			// Rewrite Location header in redirect responses (3xx)
+		ModifyResponse: func(resp *http.Response) error {
 			if location := resp.Header.Get("Location"); location != "" {
-				rewritten := ps.rewriteLocationHeader(location, sniHostname, browserHost)
-				if rewritten != location {
-					resp.Header.Set("Location", rewritten)
-					ps.logger.Info("Rewrote Location header",
-						"original", location,
-						"rewritten", rewritten,
-					)
-				}
+				resp.Header.Set("Location", rewriteLocation(location, up.target, up.prefix))
 			}
-
-			// Collect response header information
-			responseHeaderCount := len(resp.Header)
-			responseHeaderNames := make([]string, 0, responseHeaderCount)
-			for name := range resp.Header {
-				responseHeaderNames = append(responseHeaderNames, name)
-			}
-
-			// Log response details at debug level
-			ps.logger.Debug("Response received from target",
-				"status_code", resp.StatusCode,
-				"status", resp.Status,
-				"target_host", targetURL.Host,
-				"response_header_count", responseHeaderCount,
-				"response_headers", responseHeaderNames,
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			ps.logger.Error("Proxy error occurred",
+				"error", err.Error(),
+				"method", r.Method,
+				"path", r.URL.Path,
+				"target_host", up.target.Host,
 			)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		},
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ServeMux resolves plain ".." segments, but not encoded ones (..%2f),
+		// which could otherwise climb out of the target's base path.
+		if slices.Contains(strings.Split(r.URL.Path, "/"), "..") {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
 		}
+		proxy.ServeHTTP(w, r)
+	})
+}
+
+// setForwardedHeaders tells the backend about the original request. Values sent
+// by the client are dropped unless the proxy sits behind a trusted one.
+func (ps *ProxyServer) setForwardedHeaders(pr *httputil.ProxyRequest) {
+	if !ps.config.TrustForwardedHeaders {
+		pr.SetXForwarded()
+		pr.Out.Header.Del("X-Forwarded-Prefix")
+		return
+	}
+	pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
+	pr.SetXForwarded() // Appends the client address to X-Forwarded-For
+	for _, name := range []string{"X-Forwarded-Host", "X-Forwarded-Proto"} {
+		if value := pr.In.Header.Get(name); value != "" {
+			pr.Out.Header.Set(name, value)
+		}
+	}
+}
+
+// hostTarget returns the backend selected by the Host header, or nil if the
+// host is not in the allowed list.
+func (ps *ProxyServer) hostTarget(host string) *url.URL {
+	name := normalizeHostname((&url.URL{Host: host}).Hostname())
+	if name == "" || !hostAllowed(ps.config.AllowedHosts, name) {
 		return nil
 	}
-
-	// Configure error handler for proxy failures
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		// Log detailed error information
-		ps.logger.Error("Proxy error occurred",
-			"error", err.Error(),
-			"method", r.Method,
-			"url", r.URL.String(),
-			"remote_addr", r.RemoteAddr,
-			"target_host", targetURL.Host,
-		)
-		// Return standard HTTP 502 Bad Gateway response
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-	}
-
-	return proxy
+	return buildTarget(ps.config.TargetScheme, name, ps.config.TargetPort)
 }
 
-// rewriteLocationHeader rewrites a Location header URL so redirect responses
-// keep the browser on the proxy instead of redirecting to the backend directly.
-// It replaces the backend's scheme+host with the proxy's scheme+host.
-func (ps *ProxyServer) rewriteLocationHeader(location, backendHost, originalRequestHost string) string {
-	parsed, err := url.Parse(location)
+// hostAllowed matches a normalized hostname against exact names, "*.domain"
+// (subdomains only) and "*". Loopback names must be listed exactly.
+func hostAllowed(allowed []string, name string) bool {
+	if slices.Contains(allowed, name) {
+		return true
+	}
+	if isLoopback(name) {
+		return false
+	}
+	return slices.ContainsFunc(allowed, func(pattern string) bool {
+		return pattern == "*" ||
+			(strings.HasPrefix(pattern, "*.") && strings.HasSuffix(name, pattern[1:]))
+	})
+}
+
+func isLoopback(name string) bool {
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(name)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap() // ::ffff:127.0.0.1 is loopback too
+	return addr.IsLoopback() || addr.IsUnspecified()
+}
+
+func normalizeHostname(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".")
+}
+
+// buildTarget creates a target URL, leaving out the port when it is the
+// scheme's default so that backends receive a clean Host header.
+func buildTarget(scheme, host string, port int) *url.URL {
+	target := &url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(port))}
+	if strconv.Itoa(port) == defaultPort(scheme) {
+		target.Host = strings.TrimSuffix(target.Host, ":"+target.Port())
+	}
+	return target
+}
+
+func defaultPort(scheme string) string {
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+// rewriteLocation keeps redirects on the proxy. A redirect to the target
+// becomes a path-only one, which is correct whatever scheme, host and port the
+// browser used. Redirects to other hosts are returned unchanged.
+func rewriteLocation(location string, target *url.URL, prefix string) string {
+	u, err := url.Parse(location)
 	if err != nil {
 		return location
 	}
-
-	// Only rewrite absolute URLs that point to the backend
-	if parsed.Host == "" {
-		// Relative redirect — already stays on the proxy
-		return location
-	}
-
-	// Normalize hostnames by stripping "www." prefix for comparison
-	normalizeHost := func(h string) string {
-		return strings.TrimPrefix(strings.ToLower(h), "www.")
-	}
-
-	locationHost := normalizeHost(parsed.Hostname())
-	normalizedBackend := normalizeHost(backendHost)
-	normalizedTarget := normalizeHost(ps.config.TargetHost)
-
-	// Check if the redirect points to the backend or the configured target host
-	if locationHost == normalizedBackend || locationHost == normalizedTarget {
-		// Determine the proxy's own scheme and host
-		proxyScheme := "http"
-		if ps.config.EnableTLS {
-			proxyScheme = "https"
+	if u.Host != "" {
+		if !sameHost(u, target) {
+			return location
 		}
-		proxyHost := originalRequestHost
-		// If originalRequestHost doesn't have a port, add the listen port
-		if _, _, err := net.SplitHostPort(proxyHost); err != nil {
-			proxyHost = net.JoinHostPort(proxyHost, strconv.Itoa(ps.config.ListenPort))
-		}
-
-		parsed.Scheme = proxyScheme
-		parsed.Host = proxyHost
-		return parsed.String()
+	} else if u.Scheme != "" || !strings.HasPrefix(u.Path, "/") {
+		return location // Relative to the current page
 	}
 
-	ps.logger.Debug("Location header not rewritten (host mismatch)",
-		"location", location,
-		"location_host", locationHost,
-		"backend_host", normalizedBackend,
-		"target_host", normalizedTarget,
-	)
-	return location
+	base := strings.TrimSuffix(target.EscapedPath(), "/")
+	rest, ok := strings.CutPrefix(u.EscapedPath(), base)
+	if !ok || (rest != "" && rest[0] != '/') {
+		return location // Outside the part of the target that is proxied
+	}
+
+	// Exactly one leading slash: "//host" would send the browser elsewhere.
+	rewritten := prefix + "/" + strings.TrimLeft(rest, "/")
+	if u.RawQuery != "" {
+		rewritten += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		rewritten += "#" + u.EscapedFragment()
+	}
+	return rewritten
+}
+
+// sameHost reports whether a redirect points at the target, ignoring "www.".
+func sameHost(location, target *url.URL) bool {
+	name := func(u *url.URL) string {
+		return strings.TrimPrefix(normalizeHostname(u.Hostname()), "www.")
+	}
+	if name(location) != name(target) {
+		return false
+	}
+	targetPort := target.Port()
+	if targetPort == "" {
+		targetPort = defaultPort(target.Scheme)
+	}
+	return location.Port() == "" || location.Port() == targetPort
 }

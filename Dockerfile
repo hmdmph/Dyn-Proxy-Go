@@ -1,37 +1,26 @@
-# Build stage
-FROM golang:1.24-alpine AS builder
-
-# Set working directory
+# Build on the native architecture and cross-compile, which avoids slow emulation
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27-alpine AS builder
 WORKDIR /app
 
-# Copy go mod and go.sum files (go.sum may not exist for projects without external dependencies)
-COPY go.mod ./
-COPY go.su[m] ./
-
-# Download dependencies
+COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
-COPY . .
+COPY *.go ./
+COPY templates ./templates
 
-# Build the binary
-RUN CGO_ENABLED=0 go build -a -installsuffix cgo -o dyn-proxy-go .
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o dyn-proxy-go .
 
-# Final stage - distroless
-FROM gcr.io/distroless/static-debian11:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
+LABEL org.opencontainers.image.source="https://github.com/hmdmph/Dyn-Proxy-Go" \
+      org.opencontainers.image.licenses="MIT"
 
-# Copy the binary from builder stage
 COPY --from=builder /app/dyn-proxy-go /dyn-proxy-go
-
-# Use non-root user
 USER nonroot:nonroot
-
-# Expose port
 EXPOSE 8080
 
-# Health check
+# The image has no shell, so the binary checks itself
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD ["/dyn-proxy-go", "-help"] || exit 1
+  CMD ["/dyn-proxy-go", "-healthcheck"]
 
-# Run the binary
 ENTRYPOINT ["/dyn-proxy-go"]

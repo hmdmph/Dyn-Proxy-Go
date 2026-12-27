@@ -3,12 +3,13 @@ GOCMD=go
 GOBUILD=$(GOCMD) build
 GOCLEAN=$(GOCMD) clean
 GOTEST=$(GOCMD) test
-GOGET=$(GOCMD) get
 GOMOD=$(GOCMD) mod
 BINARY_NAME=dyn-proxy-go
-DOCKER_IMAGE=dyn-proxy-go
-DOCKER_TAG=0.1.0-rc4
+DOCKER_IMAGE=docker.io/hmdmph/dyn-proxy-go
+VERSION=0.2.0
 PLATFORMS=linux/amd64,linux/arm64
+RELEASE_TARGETS=linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
+KIND_CLUSTER=kind-cluster
 
 # Default target
 .DEFAULT_GOAL := help
@@ -24,18 +25,18 @@ help:
 ## build: Build the binary
 .PHONY: build
 build:
-	$(GOBUILD) -o $(BINARY_NAME) -v ./...
+	$(GOBUILD) -o $(BINARY_NAME) .
 
 ## clean: Clean build files
 .PHONY: clean
 clean:
 	$(GOCLEAN)
-	rm -f $(BINARY_NAME)
+	rm -rf $(BINARY_NAME) dist
 
 ## test: Run tests
 .PHONY: test
 test:
-	$(GOTEST) -v ./...
+	$(GOTEST) -race ./...
 
 ## test-coverage: Run tests with coverage
 .PHONY: test-coverage
@@ -48,10 +49,10 @@ test-coverage:
 run: build
 	./$(BINARY_NAME)
 
-## run-dev: Run the application with development settings(as a proxy to httpbin.org)
+## run-dev: Run with the example proxy list and debug logging
 .PHONY: run-dev
 run-dev: build
-	./$(BINARY_NAME) -log-level=error -skip-tls-verify=true -target-host=httpbin.org -target-port=443 -sni=httpbin.org -proxy-list=/tmp/plist.yaml
+	./$(BINARY_NAME) -log-level=debug -proxy-list=./examples/proxies.yaml
 
 ## deps: Download and tidy dependencies
 .PHONY: deps
@@ -74,43 +75,44 @@ vet:
 lint:
 	golangci-lint run
 
-## docker-build: Build Docker image
+## docker-build: Build the multi-architecture image
 .PHONY: docker-build
 docker-build:
-	podman manifest create $(DOCKER_IMAGE):$(DOCKER_TAG)
-	podman buildx build --platform $(PLATFORMS) --tls-verify=false --manifest $(DOCKER_IMAGE):$(DOCKER_TAG) .
-	podman tag localhost/$(DOCKER_IMAGE):$(DOCKER_TAG) hmdmph/$(DOCKER_IMAGE):$(DOCKER_TAG)
+	-podman manifest rm $(DOCKER_IMAGE):$(VERSION)
+	podman build --format docker --platform $(PLATFORMS) --manifest $(DOCKER_IMAGE):$(VERSION) .
 
-## docker-build-local: Build Docker image for local architecture only
+## docker-build-local: Build the image for this machine only
 .PHONY: docker-build-local
 docker-build-local:
-	podman build --tls-verify=false -t $(DOCKER_IMAGE):$(DOCKER_TAG)-local .
+	podman build --format docker -t $(DOCKER_IMAGE):$(VERSION)-local .
 
-## docker-run: Run Docker container
+## docker-run: Run the published image
 .PHONY: docker-run
 docker-run:
-	podman --tls-verify=false run -p 8080:8080 --rm $(DOCKER_IMAGE):$(DOCKER_TAG) --tls-verify=false
+	podman run -p 8080:8080 --rm $(DOCKER_IMAGE):$(VERSION)
 
-## docker-run-dev: Run Docker container with development settings
+## docker-run-dev: Run the local image with the example proxy list
 .PHONY: docker-run-dev
-docker-run-dev:
-	podman run -p 8080:8080 --rm \
-		-e TARGET_HOST=httpbin.org \
-		-e TARGET_PORT=443 \
-		-e SNI=httpbin.org \
-		-e LOG_LEVEL=error \
-		-e PROXY_LIST='$(cat /tmp/plist.yaml)' \
-		$(DOCKER_IMAGE):$(DOCKER_TAG)-local
+docker-run-dev: docker-build-local
+	podman run -p 8080:8080 --rm -e LOG_LEVEL=debug \
+		-e PROXY_LIST="$$(cat examples/proxies.yaml)" \
+		$(DOCKER_IMAGE):$(VERSION)-local
 
-## docker-push: Push Docker image to registry
+## docker-push: Push the multi-architecture image to Docker Hub
 .PHONY: docker-push
 docker-push:
-	podman manifest push hmdmph/$(DOCKER_IMAGE):$(DOCKER_TAG)
+	podman manifest push --all $(DOCKER_IMAGE):$(VERSION)
 
-## kind-load: Load image into Kind cluster
+## kind-create: Create the Kind cluster
+.PHONY: kind-create
+kind-create:
+	kind create cluster --name $(KIND_CLUSTER)
+
+## kind-load: Load the local image into the Kind cluster
 .PHONY: kind-load
-kind-load:
-	podman save localhost/$(DOCKER_IMAGE):$(DOCKER_TAG) | kind load image-archive /dev/stdin --name kind-cluster
+kind-load: docker-build-local
+	podman tag $(DOCKER_IMAGE):$(VERSION)-local $(DOCKER_IMAGE):$(VERSION)
+	podman save $(DOCKER_IMAGE):$(VERSION) | kind load image-archive /dev/stdin --name $(KIND_CLUSTER)
 
 ## k8s-deploy: Deploy to Kubernetes (requires kubectl and k8s manifests)
 .PHONY: k8s-deploy
@@ -124,24 +126,29 @@ k8s-delete:
 
 ## kind-deploy: Build, load into Kind, and deploy to Kubernetes
 .PHONY: kind-deploy
-kind-deploy: docker-build-local kind-load k8s-deploy
+kind-deploy: kind-load k8s-deploy
 
 ## kind-setup: Complete Kind setup - create cluster, build, load, and deploy
 .PHONY: kind-setup
-kind-setup: kind-create docker-build kind-load k8s-deploy
+kind-setup: kind-create kind-load k8s-deploy
 
 ## install-tools: Install development tools
 .PHONY: install-tools
 install-tools:
-	$(GOGET) -u github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+	$(GOCMD) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
 
 ## all: Run fmt, vet, test, and build
 .PHONY: all
 all: fmt vet test build
 
-## release: Build for multiple platforms
+## release: Build release binaries and checksums into dist/
 .PHONY: release
 release:
-	GOOS=linux GOARCH=amd64 $(GOBUILD) -o $(BINARY_NAME)-linux-amd64 ./...
-	GOOS=darwin GOARCH=amd64 $(GOBUILD) -o $(BINARY_NAME)-darwin-amd64 ./...
-	GOOS=windows GOARCH=amd64 $(GOBUILD) -o $(BINARY_NAME)-windows-amd64.exe ./...
+	rm -rf dist && mkdir -p dist
+	@set -e; for target in $(RELEASE_TARGETS); do \
+		os=$${target%/*}; arch=$${target#*/}; ext=; \
+		if [ $$os = windows ]; then ext=.exe; fi; \
+		echo "building $$target"; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GOBUILD) -trimpath -ldflags="-s -w" -o dist/$(BINARY_NAME)-$$os-$$arch$$ext .; \
+	done
+	cd dist && shasum -a 256 $(BINARY_NAME)-* > checksums.txt

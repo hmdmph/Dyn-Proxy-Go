@@ -7,115 +7,115 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
-	"net/http/httputil"
 	"os"
-	"strings"
+	"slices"
+	"time"
 )
 
 //go:embed templates/dashboard.html
 var templateFS embed.FS
 
 // ProxyServer encapsulates all components needed for the HTTP proxy service.
-// It manages the HTTP server, reverse proxy, logging, and graceful shutdown.
 type ProxyServer struct {
-	config   *Config                // Configuration parameters
-	logger   *slog.Logger           // Structured logger instance
-	server   *http.Server           // HTTP server instance
-	proxy    *httputil.ReverseProxy // Reverse proxy handler
-	template *template.Template     // HTML template for proxy list page
+	config       *Config
+	logger       *slog.Logger
+	server       *http.Server
+	template     *template.Template
+	transport    *http.Transport // Shared by all routes
+	defaultProxy http.Handler    // Forwards to TargetHost; nil if not configured
 }
 
 // NewProxyServer creates and configures a new proxy server instance.
-// It sets up structured logging and creates a dynamic proxy that uses the request domain
-// for both target host and SNI configuration.
-func NewProxyServer(config *Config) *ProxyServer {
-	// Initialize structured JSON logging with configurable level
-	var logLevel slog.Level
-	switch strings.ToLower(config.LogLevel) {
-	case "debug":
-		logLevel = slog.LevelDebug
-	case "info":
-		logLevel = slog.LevelInfo
-	case "warn":
-		logLevel = slog.LevelWarn
-	case "error":
-		logLevel = slog.LevelError
-	default:
-		logLevel = slog.LevelInfo
-	}
-
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: logLevel,
-	}))
-
-	// Verify logger initialization
-	logger.Info("Logger initialized", "log_level", config.LogLevel, "effective_level", logLevel.String())
-
-	// Parse proxy list configuration
-	proxyList, err := parseProxyList(config.ProxyListYAML)
-	if err != nil {
-		logger.Error("Failed to parse proxy list", "error", err)
-		proxyList = &ProxyListConfig{ProxyList: []ProxyEntry{}}
-	}
-	config.ProxyList = proxyList
-
-	// Load HTML template from embedded filesystem
+func NewProxyServer(config *Config) (*ProxyServer, error) {
 	tmpl, err := template.ParseFS(templateFS, "templates/dashboard.html")
 	if err != nil {
-		logger.Error("Failed to parse HTML template", "error", err)
+		return nil, fmt.Errorf("failed to parse HTML template: %w", err)
+	}
+	if config.ProxyList == nil {
+		config.ProxyList = &ProxyListConfig{}
 	}
 
-	return &ProxyServer{
-		config:   config,
-		logger:   logger,
-		proxy:    nil, // We'll create dynamic proxies per request
-		template: tmpl,
+	ps := &ProxyServer{
+		config:    config,
+		logger:    slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: config.LogLevel})),
+		template:  tmpl,
+		transport: newTransport(config.SkipTLSVerify),
 	}
-}
 
-// Start initializes and starts the HTTP proxy server.
-// It sets up the HTTP routes, configures the server with timeouts,
-// and starts listening for incoming connections.
-func (ps *ProxyServer) Start() error {
-	// Create HTTP request multiplexer for routing
-	mux := http.NewServeMux()
-
-	// Register health check endpoint for Kubernetes probes
-	mux.HandleFunc("/health", ps.healthHandler)
-
-	// Register catch-all handler for both dashboard and proxying requests
-	mux.HandleFunc("/", ps.rootHandler)
+	if config.TargetHost != "" {
+		transport := ps.transport
+		if config.SNI != "" && config.SNI != config.TargetHost {
+			transport = newTransport(config.SkipTLSVerify)
+			transport.TLSClientConfig.ServerName = config.SNI
+		}
+		ps.defaultProxy = ps.proxyTo(upstream{
+			target:    buildTarget(config.TargetScheme, config.TargetHost, config.TargetPort),
+			transport: transport,
+		})
+	}
 
 	ps.server = &http.Server{
-		Addr:         fmt.Sprintf(":%d", ps.config.ListenPort),
-		Handler:      mux,
-		ReadTimeout:  ps.config.ReadTimeout,
-		WriteTimeout: ps.config.WriteTimeout,
-		IdleTimeout:  ps.config.IdleTimeout,
+		Addr: fmt.Sprintf(":%d", config.ListenPort),
+		Handler: chain(ps.routes(),
+			logRequests(ps.logger),
+			basicAuth(config.BasicAuthUser, config.BasicAuthPassword),
+		),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       config.ReadTimeout,
+		WriteTimeout:      config.WriteTimeout,
+		IdleTimeout:       config.IdleTimeout,
+	}
+	return ps, nil
+}
+
+// routes registers all endpoints. The longest matching path wins.
+func (ps *ProxyServer) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", ps.healthHandler)
+	mux.Handle("/{$}", securityHeaders(http.HandlerFunc(ps.dashboardHandler)))
+
+	for _, entry := range ps.config.ProxyList.ProxyList {
+		if entry.targetURL == nil {
+			continue
+		}
+		up := upstream{target: entry.targetURL, transport: ps.transport}
+		if entry.StripPrefix {
+			up.prefix = entry.Path
+		}
+		handler := http.StripPrefix(up.prefix, ps.proxyTo(up))
+		mux.Handle(entry.Path, handler)
+		mux.Handle(entry.Path+"/", handler)
 	}
 
-	ps.logger.Info("Starting dynamic proxy server",
-		"listen_port", ps.config.ListenPort,
-		"target_port", ps.config.TargetPort,
-		"target_scheme", ps.config.TargetScheme,
-		"log_level", ps.config.LogLevel,
-		"skip_tls_verify", ps.config.SkipTLSVerify,
-		"enable_tls", ps.config.EnableTLS,
-		"mode", "dynamic_host_and_sni",
+	mux.HandleFunc("/", ps.defaultHandler)
+	return mux
+}
+
+// Start listens for connections until Stop is called.
+func (ps *ProxyServer) Start() error {
+	c := ps.config
+	if c.SkipTLSVerify {
+		ps.logger.Warn("Backend TLS certificates are not verified (SKIP_TLS_VERIFY)")
+	}
+	if slices.Contains(c.AllowedHosts, "*") {
+		ps.logger.Warn("ALLOWED_HOSTS=* makes this an open proxy; do not expose it to untrusted networks")
+	}
+	ps.logger.Info("Starting proxy server",
+		"listen_port", c.ListenPort,
+		"tls", c.EnableTLS,
+		"basic_auth", c.BasicAuthUser != "",
+		"dashboard_entries", len(c.ProxyList.ProxyList),
+		"default_target", c.TargetHost,
+		"allowed_hosts", c.AllowedHosts,
 	)
-
-	if ps.config.EnableTLS {
-		ps.logger.Info("Starting HTTPS server", "cert_file", ps.config.TLSCertFile, "key_file", ps.config.TLSKeyFile)
-		return ps.server.ListenAndServeTLS(ps.config.TLSCertFile, ps.config.TLSKeyFile)
-	} else {
-		ps.logger.Info("Starting HTTP server")
-		return ps.server.ListenAndServe()
+	if c.EnableTLS {
+		return ps.server.ListenAndServeTLS(c.TLSCertFile, c.TLSKeyFile)
 	}
+	return ps.server.ListenAndServe()
 }
 
 // Stop gracefully shuts down the proxy server.
 // It waits for active connections to finish within the provided context timeout.
 func (ps *ProxyServer) Stop(ctx context.Context) error {
-	ps.logger.Info("Initiating graceful shutdown")
 	return ps.server.Shutdown(ctx)
 }
