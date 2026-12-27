@@ -1,0 +1,113 @@
+# Every three weeks: update Go and all modules, test, release, and report in the
+# "Automatic updates" issue. "Run workflow" does the same at any time.
+name: Scheduled update
+
+on:
+  schedule:
+    - cron: "23 5 * * 1" # Every Monday; the first job lets every third one through
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: scheduled-update
+
+jobs:
+  due:
+    runs-on: ubuntu-latest
+    outputs:
+      due: ${{ steps.check.outputs.due }}
+    steps:
+      - id: check
+        run: |
+          # Cron cannot express "every three weeks", so count weeks since 1970.
+          week=$(( $(date +%s) / 604800 ))
+          if [ "$GITHUB_EVENT_NAME" != schedule ] || [ $(( week % 3 )) -eq 0 ]; then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    needs: due
+    if: needs.due.outputs.due == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - id: prepare
+        run: |
+          version=$(./scripts/update.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test
+        if: steps.prepare.outputs.version != ''
+        run: |
+          go vet ./...
+          go test -race ./...
+          docker build .
+      - name: Commit and tag
+        if: steps.prepare.outputs.version != ''
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          git config user.name "Manoj Prasanna Handapangoda"
+          git config user.email "hmdmph@gmail.com"
+          git commit -s -a -m "Release $VERSION: update Go and dependencies"
+          git tag "$VERSION"
+          git push --atomic origin HEAD:main "refs/tags/$VERSION"
+
+  # Called directly, because tags pushed by a workflow do not start other ones.
+  release:
+    needs: update
+    if: needs.update.outputs.version != ''
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.update.outputs.version }}
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  notify:
+    needs: [due, update, release]
+    if: always() && needs.due.outputs.due == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report in the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          UPDATE: ${{ needs.update.result }}
+          RELEASE: ${{ needs.release.result }}
+          VERSION: ${{ needs.update.outputs.version }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$UPDATE" != success ]; then
+            message="❌ The update failed, and nothing was released. [See the log]($RUN_URL)."
+          elif [ -z "$VERSION" ]; then
+            message="✅ Go and all dependencies are already up to date. Nothing to release."
+          elif [ "$RELEASE" = success ]; then
+            message="🚀 [$VERSION]($REPO_URL/releases/tag/$VERSION) is released on GitHub, Docker Hub and GHCR."
+          else
+            message="⚠️ $VERSION is tagged, but publishing it failed at least partly. [See the log]($RUN_URL), fix the cause, then choose \"Re-run failed jobs\" there."
+          fi
+          title="Automatic updates"
+          issue=$(gh issue list --state open --author "app/github-actions" --limit 100 --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "@$OWNER $message"
+          else
+            gh issue create --title "$title" --assignee "$OWNER" --body "@$OWNER $message"
+          fi

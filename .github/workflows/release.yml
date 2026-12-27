@@ -1,0 +1,113 @@
+# Publishes a version: GitHub release with binaries, and images on Docker Hub
+# and GHCR. Runs for pushed tags, for scheduled updates, and by hand. It is safe
+# to run again for the same tag, for example after renewing DOCKERHUB_TOKEN.
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  workflow_call:
+    inputs:
+      tag: {type: string, required: true}
+    secrets:
+      DOCKERHUB_TOKEN: {required: false}
+  workflow_dispatch:
+    inputs:
+      tag: {description: "Existing tag to publish, e.g. 0.2.0", type: string, required: true}
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  github:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            exit 0
+          fi
+          awk -v v="$TAG" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md has no section for $TAG"; exit 1; }
+          make release
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md
+
+  # One job per registry, so that a problem with one does not block the other.
+  image:
+    name: image (${{ matrix.registry }})
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - registry: docker.io
+            user: hmdmph
+          - registry: ghcr.io
+            user: ${{ github.actor }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Build and push the image
+        env:
+          REGISTRY: ${{ matrix.registry }}
+          REGISTRY_USER: ${{ matrix.user }}
+          PASSWORD: ${{ matrix.registry == 'ghcr.io' && github.token || secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$PASSWORD" ]; then
+            echo "::error::The DOCKERHUB_TOKEN secret is not set"
+            exit 1
+          fi
+          echo "$PASSWORD" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+          image="$REGISTRY/hmdmph/dyn-proxy-go"
+          floating=()
+          newest=$(git ls-remote --tags --refs origin | sed 's#.*/##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ "$TAG" = "$newest" ]; then
+            floating=(-t "$image:${TAG%.*}" -t "$image:latest")
+          fi
+
+          # A published version is never replaced; only the floating tags move.
+          if docker buildx imagetools inspect "$image:$TAG" >/dev/null 2>&1; then
+            echo "$image:$TAG already exists"
+            if [ ${#floating[@]} -gt 0 ]; then
+              docker buildx imagetools create "${floating[@]}" "$image:$TAG"
+            fi
+            exit 0
+          fi
+
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --pull --push -t "$image:$TAG" "${floating[@]}" .

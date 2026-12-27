@@ -4,7 +4,7 @@ A small reverse proxy with a dashboard. List your services in YAML, and each one
 
 Source, full documentation and release notes: https://github.com/hmdmph/Dyn-Proxy-Go
 
-**Tags:** `0.2.0` (linux/amd64, linux/arm64). Versions before 0.2.0 are open proxies: any client can use them to reach other hosts. Please upgrade.
+**Tags:** `0.2` follows patch releases, `latest` is the newest version, and full versions such as `0.2.0` never change. All are for linux/amd64 and linux/arm64, and are also on GHCR as `ghcr.io/hmdmph/dyn-proxy-go`. Versions before 0.2.0 are open proxies: any client can use them to reach other hosts. Please upgrade.
 
 ## Quick start
 
@@ -25,7 +25,7 @@ Run it:
 docker run --rm -p 8080:8080 \
   -v "$PWD/proxies.yaml:/proxies.yaml:ro" \
   -e PROXY_LIST=/proxies.yaml \
-  hmdmph/dyn-proxy-go:0.2.0
+  hmdmph/dyn-proxy-go:0.2
 ```
 
 Open http://localhost:8080 for the dashboard, or try `curl http://localhost:8080/httpbin/get`.
@@ -35,7 +35,7 @@ Open http://localhost:8080 for the dashboard, or try `curl http://localhost:8080
 ```yaml
 services:
   proxy:
-    image: hmdmph/dyn-proxy-go:0.2.0
+    image: hmdmph/dyn-proxy-go:0.2
     ports:
       - "8080:8080"
     environment:

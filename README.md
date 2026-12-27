@@ -26,8 +26,10 @@ A small HTTP/HTTPS reverse proxy written in Go, with a dashboard. List your serv
 docker run --rm -p 8080:8080 \
   -v "$PWD/examples/proxies.yaml:/proxies.yaml:ro" \
   -e PROXY_LIST=/proxies.yaml \
-  hmdmph/dyn-proxy-go:0.2.0
+  hmdmph/dyn-proxy-go:0.2
 ```
+
+The same image is on GHCR as `ghcr.io/hmdmph/dyn-proxy-go`. The `0.2` tag follows patch releases; use a full version such as `0.2.0` to pin one.
 
 Open http://localhost:8080 for the dashboard, or try `curl http://localhost:8080/httpbin/get`.
 
@@ -158,6 +160,7 @@ middleware.go        Logging, login, security headers
 templates/           Dashboard HTML, embedded in the binary
 examples/            Example proxy list
 k8s/                 Kubernetes manifests
+scripts/update.sh    Updates Go and modules, used by the scheduled workflow
 ```
 
 To add behavior to every request, write a `middleware` and add it to the chain in `server.go`.
@@ -183,9 +186,14 @@ make docker-push     # Push it to Docker Hub
 
 ### Releasing
 
-1. Update the version in `Makefile`, `k8s/deployment.yaml`, `README.md` and `DOCKERHUB.md`, and add a section to `CHANGELOG.md`.
-2. Push a tag such as `0.2.0`. GitHub Actions runs the tests and publishes the release with its notes and binaries.
-3. Run `make docker-build docker-push`.
+**Automatic:** every three weeks, the *Scheduled update* workflow updates Go and all modules, runs the tests, and publishes a patch release if anything changed. It reports the result in the "Automatic updates" issue. To run it at any time, use *Run workflow* on the Actions page.
+
+**By hand:**
+
+1. Update the version in `Makefile` and `k8s/deployment.yaml`, and add a section to `CHANGELOG.md`. For a new minor version, also update the image tags in `README.md` and `DOCKERHUB.md`.
+2. Push a tag such as `0.3.0`.
+
+Both publish the GitHub release with its binaries, and the images on Docker Hub and GHCR. Docker Hub needs a repository secret named `DOCKERHUB_TOKEN`, an access token with read and write access. If it expires, renew it and re-run the failed job.
 
 ## Security
 
