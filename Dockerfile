@@ -1,5 +1,5 @@
 # Build on the native architecture and cross-compile, which avoids slow emulation
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27-alpine AS builder
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5-alpine AS builder
 WORKDIR /app
 
 COPY go.mod go.sum ./
