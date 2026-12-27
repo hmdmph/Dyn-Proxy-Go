@@ -1,0 +1,13 @@
+# Run with: ./dyn-proxy-go -proxy-list=./examples/proxies.yaml
+proxyList:
+  # http://localhost:8080/httpbin/get -> https://httpbin.org/get
+  - name: HTTPBin
+    path: /httpbin
+    target: https://httpbin.org
+    stripPrefix: true
+    icon: "🧪"
+
+  # http://localhost:8080/repos/golang/go -> https://api.github.com/repos/golang/go
+  - name: GitHub Repos API
+    path: /repos
+    target: https://api.github.com

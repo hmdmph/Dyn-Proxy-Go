@@ -3,117 +3,129 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Go](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
-A dynamic HTTP/HTTPS reverse proxy written in Go that intelligently routes requests based on the incoming `Host` header or HTTP/2 `:authority` pseudo-header. Features dynamic SNI support, transparent proxying, a built-in dashboard UI, and Kubernetes-ready deployment.
+A small HTTP/HTTPS reverse proxy written in Go, with a dashboard. List your services in YAML, and each one gets a card on the dashboard and a path on the proxy.
 
 ## Features
 
-- **Dynamic Routing** — Automatically routes requests based on `Host` header (HTTP/1.1) or `:authority` pseudo-header (HTTP/2)
-- **Dynamic SNI** — Automatic Server Name Indication based on request domain for proper TLS handshakes
-- **Transparent Proxying** — Preserves original `Host` headers for backend servers
-- **Dashboard UI** — Configurable HTML dashboard listing proxy endpoints
-- **Structured Logging** — JSON-formatted logs with configurable levels and detailed request tracking
-- **Health Checks** — Built-in `/health` endpoint for Kubernetes liveness/readiness probes
-- **Graceful Shutdown** — Proper signal handling (`SIGINT`, `SIGTERM`) for clean shutdowns
-- **Flexible Configuration** — CLI flags and environment variables
-- **Distroless Docker Image** — Minimal, secure container image
-- **Kubernetes Ready** — Complete K8s manifests included
+- **Per-route targets** — Each path forwards to its own backend, with optional prefix stripping
+- **Closed by default** — Only forwards to targets you configure
+- **Dashboard UI** — One card per service, no JavaScript
+- **Optional login** — HTTP basic auth for the dashboard and all routes
+- **Host routing** — Optionally routes by `Host` header, for an explicit list of hosts
+- **WebSockets and server-sent events** — Work without extra configuration
+- **Structured logging** — One JSON line per request
+- **Easy to run** — Single binary, distroless multi-arch image, Kubernetes manifests, `/health` endpoint
 
 ![dyn-proxy-go-UI](./dyn-proxy-go.png)
 
 ## Quick Start
 
-### Build & Run
-
-```bash
-# Build
-make build
-
-# Run with defaults (listens on :8080, proxies to port 443 via HTTPS)
-./dyn-proxy-go
-
-# Run with custom settings
-./dyn-proxy-go -target-port=443 -target-scheme=https -log-level=debug
-
-# Or use environment variables
-export TARGET_PORT=443
-export TARGET_SCHEME=https
-export LOG_LEVEL=debug
-./dyn-proxy-go
-```
-
-### Test the Proxy
-
-```bash
-# Route to httpbin.org via Host header
-curl -H "Host: httpbin.org" http://localhost:8080/get
-
-# Route to different backends dynamically
-curl -H "Host: api.github.com" http://localhost:8080/zen
-curl -H "Host: httpbin.org" http://localhost:8080/ip
-```
-
 ### Docker
 
 ```bash
-make docker-build
-make docker-run
+docker run --rm -p 8080:8080 \
+  -v "$PWD/examples/proxies.yaml:/proxies.yaml:ro" \
+  -e PROXY_LIST=/proxies.yaml \
+  hmdmph/dyn-proxy-go:0.2.0
+```
 
-# With dev settings (debug logging, httpbin target)
-make docker-run-dev
+Open http://localhost:8080 for the dashboard, or try `curl http://localhost:8080/httpbin/get`.
+
+### Binary
+
+Download one from the [releases page](https://github.com/hmdmph/Dyn-Proxy-Go/releases), or build it:
+
+```bash
+make build
+./dyn-proxy-go -proxy-list=./examples/proxies.yaml
 ```
 
 ### Kubernetes
 
+Edit `PROXY_LIST` in `k8s/configmap.yaml`, then:
+
 ```bash
-make k8s-deploy    # Deploy
-make k8s-delete    # Teardown
+make k8s-deploy
+kubectl port-forward service/dyn-proxy-go-service 8080:80
+```
+
+To require a login, create the optional secret and restart the deployment:
+
+```bash
+kubectl create secret generic dyn-proxy-go-auth \
+  --from-literal=BASIC_AUTH_USER=admin \
+  --from-literal=BASIC_AUTH_PASSWORD='choose-a-password'
+kubectl rollout restart deployment/dyn-proxy-go
 ```
 
 ## Configuration
 
-All options can be set via CLI flags or environment variables. CLI flags take precedence.
-
-| Flag | Env Variable | Default | Description |
-|------|-------------|---------|-------------|
-| `-port` | `LISTEN_PORT` | `8080` | Proxy listen port |
-| `-target-host` | `TARGET_HOST` | `example.com` | Fallback target host |
-| `-target-port` | `TARGET_PORT` | `443` | Target port to proxy to |
-| `-target-scheme` | `TARGET_SCHEME` | `https` | Target scheme (`http` / `https`) |
-| `-sni` | `SNI` | *(dynamic)* | SNI hostname (auto-set from request) |
-| `-log-level` | `LOG_LEVEL` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
-| `-skip-tls-verify` | `SKIP_TLS_VERIFY` | `false` | Skip TLS certificate verification |
-| `-enable-tls` | `ENABLE_TLS` | `false` | Enable TLS for the proxy itself |
-| `-tls-cert` | `TLS_CERT_FILE` | `/etc/certs/tls.crt` | TLS certificate file path |
-| `-tls-key` | `TLS_KEY_FILE` | `/etc/certs/tls.key` | TLS private key file path |
-| `-read-timeout` | `READ_TIMEOUT` | `30` | Read timeout (seconds) |
-| `-write-timeout` | `WRITE_TIMEOUT` | `30` | Write timeout (seconds) |
-| `-idle-timeout` | `IDLE_TIMEOUT` | `120` | Idle timeout (seconds) |
-| `-page-title` | `PAGE_TITLE` | | Dashboard page title |
-| `-sub-title` | `SUB_TITLE` | | Dashboard subtitle |
-| `-page-gradient` | `PAGE_GRADIENT` | | Dashboard CSS gradient |
-| `-page-title-icon` | `PAGE_TITLE_ICON` | | Dashboard title icon |
-| `-proxy-list` | `PROXY_LIST` | | YAML proxy list for dashboard |
-
-### Dynamic Routing Behavior
-
-The proxy operates in **dynamic mode** by default:
-
-1. Extracts the target domain from the incoming request's `Host` header or `:authority` pseudo-header
-2. Routes requests to the extracted domain using the configured target port and scheme
-3. Automatically sets SNI to match the request domain for proper TLS handshake
-4. Preserves the original `Host` header for the backend server
-
-### Dashboard Configuration
-
-Configure the dashboard with a YAML proxy list via the `PROXY_LIST` environment variable:
+### Proxy list
 
 ```yaml
 proxyList:
-  - name: My API
-    path: /api
-  - name: HTTPBin
-    path: /
+  - name: Users API
+    path: /users
+    target: https://users.internal:8443
+    stripPrefix: true
+    icon: "👤"
 ```
+
+| Field | Description |
+|---|---|
+| `name` | Text on the dashboard card |
+| `path` | Path on the proxy. It matches whole segments, and the longest match wins |
+| `target` | Backend URL, optionally with a base path. Without it, the card is only a link, and the default target handles the request |
+| `stripPrefix` | Remove `path` before forwarding: `/users/42` reaches the backend as `/42` |
+| `icon` | Emoji for the card. Random if empty |
+
+With `stripPrefix`, redirects are corrected automatically, but links inside HTML pages are not. If an app uses absolute links such as `/static/app.js`, set its base URL to `path`; the proxy sends it in `X-Forwarded-Prefix`.
+
+### Settings
+
+Use flags or environment variables. Flags take precedence, and an invalid value stops the proxy at startup.
+
+| Flag | Env variable | Default | Description |
+|------|-------------|---------|-------------|
+| `-proxy-list` | `PROXY_LIST` | | Proxy list: inline YAML, or a file path starting with `/` or `.` |
+| `-port` | `LISTEN_PORT` | `8080` | Listen port |
+| *(env only)* | `BASIC_AUTH_USER` | | Login user; set together with the password |
+| *(env only)* | `BASIC_AUTH_PASSWORD` | | Login password |
+| `-target-host` | `TARGET_HOST` | | Default target, for requests that match no route |
+| `-target-port` | `TARGET_PORT` | `443` | Port for the default target and allowed hosts |
+| `-target-scheme` | `TARGET_SCHEME` | `https` | Scheme for the default target and allowed hosts |
+| `-sni` | `SNI` | target host | TLS server name for the default target |
+| `-allowed-hosts` | `ALLOWED_HOSTS` | | Hosts that clients may select with the `Host` header |
+| `-trust-forwarded-headers` | `TRUST_FORWARDED_HEADERS` | `false` | Keep incoming `X-Forwarded-*` headers |
+| `-skip-tls-verify` | `SKIP_TLS_VERIFY` | `false` | Do not verify backend certificates |
+| `-enable-tls` | `ENABLE_TLS` | `false` | Serve HTTPS |
+| `-tls-cert` | `TLS_CERT_FILE` | `/etc/certs/tls.crt` | Certificate file |
+| `-tls-key` | `TLS_KEY_FILE` | `/etc/certs/tls.key` | Private key file |
+| `-read-timeout` | `READ_TIMEOUT` | `30` | Read timeout (seconds) |
+| `-write-timeout` | `WRITE_TIMEOUT` | `30` | Write timeout (seconds). Raise it for large downloads |
+| `-idle-timeout` | `IDLE_TIMEOUT` | `120` | Idle timeout (seconds) |
+| `-log-level` | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+| `-page-title` | `PAGE_TITLE` | | Dashboard title |
+| `-sub-title` | `SUB_TITLE` | | Dashboard subtitle |
+| `-page-gradient` | `PAGE_GRADIENT` | | Start color of the background gradient |
+| `-page-title-icon` | `PAGE_TITLE_ICON` | | Icon before the title |
+
+### How requests are routed
+
+1. `/` is the dashboard and `/health` is the health check.
+2. A proxy list entry with a `target` that matches the path.
+3. A `Host` header listed in `ALLOWED_HOSTS`, forwarded to that host.
+4. The default target, if `TARGET_HOST` is set.
+5. Otherwise, 404.
+
+### Routing by Host header
+
+```bash
+ALLOWED_HOSTS="httpbin.org,*.example.com" ./dyn-proxy-go
+curl -H "Host: httpbin.org" http://localhost:8080/get
+```
+
+`*.example.com` covers subdomains only. `*` allows every host, which makes this an open proxy: only use it on a trusted network.
 
 ## Health Check
 
@@ -125,90 +137,62 @@ curl http://localhost:8080/health
 {"status":"healthy","timestamp":"2026-04-05T10:30:00Z"}
 ```
 
-## Structured Logging
+## Logging
 
-JSON-formatted logs with detailed request tracking:
+One JSON line per request. Health checks are logged at `debug` level, and query strings are left out because they often carry tokens.
 
 ```json
-{"time":"2026-04-05T10:30:00Z","level":"INFO","msg":"Starting dynamic proxy server","listen_port":8080,"target_port":443,"target_scheme":"https","mode":"dynamic_host_and_sni"}
-{"time":"2026-04-05T10:30:01Z","level":"INFO","msg":"Request received","method":"GET","url":"/get","request_host":"httpbin.org","host_source":"Host"}
-{"time":"2026-04-05T10:30:01Z","level":"INFO","msg":"Request completed","method":"GET","url":"/get","request_host":"httpbin.org","status_code":200,"duration_ms":150}
+{"time":"2026-12-27T10:30:01Z","level":"INFO","msg":"Request completed","method":"GET","path":"/httpbin/get","remote_addr":"172.17.0.1:51234","user_agent":"curl/8.7.1","request_host":"localhost:8080","status_code":200,"duration_ms":150}
 ```
-
-### Key Log Fields
-
-- **`host_source`** — Whether domain came from `Host` header or `:authority` pseudo-header
-- **`request_host`** — Domain extracted from the incoming request
-- **`sni_hostname`** — Hostname used for SNI in TLS connections
-- **`target_host`** — Target `host:port` used for the upstream connection
 
 ## Project Structure
 
 ```
-.
-├── main.go              # Entry point, signal handling, graceful shutdown
-├── config.go            # Configuration parsing (flags + env vars)
-├── server.go            # ProxyServer struct, Start/Stop, template loading
-├── proxy.go             # Dynamic reverse proxy creation with SNI
-├── handlers.go          # HTTP handlers (health, dashboard, proxy)
-├── models.go            # Data models (ProxyEntry, ProxyListConfig)
-├── proxy_test.go        # Tests
-├── templates/
-│   └── dashboard.html   # Embedded HTML template for dashboard UI
-├── Dockerfile           # Multi-stage distroless build
-├── Makefile             # Build, test, Docker, K8s commands
-├── k8s/                 # Kubernetes manifests
-│   ├── deployment.yaml
-│   ├── service.yaml
-│   └── configmap.yaml
-└── LICENSE              # MIT License
+main.go              Entry point, graceful shutdown, health check command
+config.go            Flags, environment variables, validation
+models.go            Proxy list parsing
+server.go            Server setup and route registration
+handlers.go          Health, dashboard and default handlers
+proxy.go             Forwarding, host rules, redirect rewriting
+middleware.go        Logging, login, security headers
+templates/           Dashboard HTML, embedded in the binary
+examples/            Example proxy list
+k8s/                 Kubernetes manifests
 ```
+
+To add behavior to every request, write a `middleware` and add it to the chain in `server.go`.
 
 ## Development
 
 ### Prerequisites
 
 - Go 1.24+
-- Docker / Podman (for containerization)
+- Podman (for the image commands)
 - kubectl (for Kubernetes deployment)
 
-### Make Commands
+### Make commands
 
 ```bash
-make help            # Show all available commands
-make build           # Build binary
-make test            # Run tests
-make test-coverage   # Run tests with coverage report
-make fmt             # Format code
-make vet             # Run go vet
-make lint            # Run golangci-lint
-make all             # Format, vet, test, and build
-make release         # Cross-compile for linux/darwin/windows
+make help            # Show all commands
+make all             # Format, vet, test and build
+make run-dev         # Run with the example proxy list
+make release         # Build binaries for all platforms into dist/
+make docker-build    # Build the multi-arch image
+make docker-push     # Push it to Docker Hub
 ```
 
-## Kubernetes Deployment
+### Releasing
 
-The `k8s/` directory contains ready-to-use manifests. Customize the ConfigMap:
-
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: dyn-proxy-go-config
-data:
-  TARGET_HOST: "your-api.example.com"
-  TARGET_PORT: "443"
-  TARGET_SCHEME: "https"
-  LOG_LEVEL: "info"
-```
+1. Update the version in `Makefile`, `k8s/deployment.yaml`, `README.md` and `DOCKERHUB.md`, and add a section to `CHANGELOG.md`.
+2. Push a tag such as `0.2.0`. GitHub Actions runs the tests and publishes the release with its notes and binaries.
+3. Run `make docker-build docker-push`.
 
 ## Security
 
-- **Distroless base image** — Minimal attack surface
-- **Non-root user** — Runs as UID 65532
-- **Read-only filesystem** — Container filesystem is read-only
-- **No privilege escalation** — Prevented via security context
-- **Resource limits** — CPU and memory limits configured
+- Use HTTPS when you enable the login. Basic auth is unencrypted over plain HTTP.
+- With the login enabled, the `Authorization` header is used by the proxy and not forwarded, so backends cannot use it themselves.
+- All routes share one origin in the browser, so backends can see each other's cookies. Only list backends you trust.
+- The container is distroless and runs as non-root with a read-only filesystem and no capabilities.
 
 ## License
 

@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -9,40 +13,70 @@ import (
 	"time"
 )
 
-// main is the entry point for the dyn-proxy-go service.
-// It handles configuration parsing, server initialization, signal handling, and graceful shutdown.
 func main() {
-	// Parse configuration from flags and environment variables
-	config := parseConfig()
-
-	// Initialize the proxy server with the parsed configuration
-	proxyServer := NewProxyServer(config)
-
-	// Set up signal handling for graceful shutdown
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-
-	// Start the server in a separate goroutine to avoid blocking
-	go func() {
-		if err := proxyServer.Start(); err != nil && err != http.ErrServerClosed {
-			proxyServer.logger.Error("Server failed to start", "error", err)
-			os.Exit(1)
-		}
-	}()
-
-	// Block until we receive a shutdown signal
-	<-signalChan
-	proxyServer.logger.Info("Received shutdown signal, initiating graceful shutdown")
-
-	// Create a context with timeout for graceful shutdown
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer shutdownCancel()
-
-	// Attempt graceful shutdown with timeout
-	if err := proxyServer.Stop(shutdownCtx); err != nil {
-		proxyServer.logger.Error("Graceful shutdown failed", "error", err)
+	err := run(os.Args[1:])
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, "dyn-proxy-go:", err)
 		os.Exit(1)
 	}
+}
 
-	proxyServer.logger.Info("Dyn-Proxy-Go service shutdown completed successfully")
+// run starts the service and blocks until it fails or is told to shut down.
+func run(args []string) error {
+	config, err := parseConfig(args)
+	if err != nil {
+		return err
+	}
+	if config.HealthCheck {
+		return checkHealth(config)
+	}
+
+	proxyServer, err := NewProxyServer(config)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- proxyServer.Start() }()
+
+	select {
+	case err := <-serverErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	proxyServer.logger.Info("Received shutdown signal, initiating graceful shutdown")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := proxyServer.Stop(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown failed: %w", err)
+	}
+	proxyServer.logger.Info("Shutdown completed")
+	return nil
+}
+
+// checkHealth probes the instance on this machine. The container image has no
+// shell or curl, so the Docker health check runs the binary itself.
+func checkHealth(config *Config) error {
+	scheme := "http"
+	if config.EnableTLS {
+		scheme = "https"
+	}
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		// Loopback only: the certificate is not issued for 127.0.0.1.
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+	}
+	resp, err := client.Get(fmt.Sprintf("%s://127.0.0.1:%d/health", scheme, config.ListenPort))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check returned %s", resp.Status)
+	}
+	return nil
 }

@@ -1,138 +1,175 @@
 package main
 
 import (
+	"errors"
 	"flag"
-	"math/rand"
+	"fmt"
+	"log/slog"
+	"net/netip"
 	"os"
-	"strconv"
+	"strings"
 	"time"
 )
 
 // Config holds all configuration parameters for the dyn-proxy-go service.
-// It supports both command-line flags and environment variables for flexibility.
 type Config struct {
-	// Server configuration
-	ListenPort   int           // Port for the proxy server to listen on
-	ReadTimeout  time.Duration // Maximum duration for reading the entire request
-	WriteTimeout time.Duration // Maximum duration before timing out writes of the response
-	IdleTimeout  time.Duration // Maximum amount of time to wait for the next request
+	// Server
+	ListenPort   int
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	IdleTimeout  time.Duration
+	EnableTLS    bool // Serve HTTPS instead of HTTP
+	TLSCertFile  string
+	TLSKeyFile   string
 
-	// Target configuration
-	TargetHost   string // Hostname of the target server to proxy requests to
-	TargetPort   int    // Port of the target server
-	TargetScheme string // Protocol scheme (http/https) for target server
-	SNI          string // Server Name Indication for TLS connections
+	// Default target, used when no proxy list entry matches. Empty means "none".
+	TargetHost    string
+	TargetPort    int
+	TargetScheme  string
+	SNI           string // TLS server name for the default target (defaults to TargetHost)
+	SkipTLSVerify bool   // Do not verify backend certificates
 
-	// Security and TLS configuration
-	SkipTLSVerify bool   // Whether to skip TLS certificate verification (use with caution)
-	EnableTLS     bool   // Whether to enable TLS/HTTPS for the proxy server itself
-	TLSCertFile   string // Path to TLS certificate file for proxy server
-	TLSKeyFile    string // Path to TLS private key file for proxy server
+	// Security
+	AllowedHosts          []string // Hosts clients may select with the Host header
+	TrustForwardedHeaders bool     // Keep X-Forwarded-* headers sent by the client
+	BasicAuthUser         string
+	BasicAuthPassword     string
 
-	// Logging configuration
-	LogLevel string // Logging level (debug, info, warn, error)
+	// Logging
+	LogLevel slog.Level
 
-	// UI configuration
-	PageTitleIcon string // main Icon to just before the title
-	PageTitle     string // Page title for the proxy dashboard
-	SubTitle      string // Subtitle for the proxy dashboard
-	PageGradient  string // Page gradient for the proxy dashboard
+	// Dashboard
+	PageTitleIcon string
+	PageTitle     string
+	SubTitle      string
+	PageGradient  string
+	ProxyList     *ProxyListConfig
 
-	// Proxy list configuration
-	ProxyListYAML string           // YAML string containing proxy list
-	ProxyList     *ProxyListConfig // Parsed proxy list
+	// HealthCheck makes the binary probe a running instance and exit.
+	HealthCheck bool
 }
 
-// parseConfig parses configuration from command-line flags and environment variables.
-// Environment variables take precedence over default values, and command-line flags
-// take precedence over environment variables.
-func parseConfig() *Config {
-	config := &Config{}
-
-	flag.IntVar(&config.ListenPort, "port", getEnvInt("LISTEN_PORT", 8080), "Port to listen on")
-	flag.StringVar(&config.TargetHost, "target-host", getEnvString("TARGET_HOST", "example.com"), "Target host to proxy to")
-	flag.IntVar(&config.TargetPort, "target-port", getEnvInt("TARGET_PORT", 443), "Target port to proxy to")
-	flag.StringVar(&config.TargetScheme, "target-scheme", getEnvString("TARGET_SCHEME", "https"), "Target scheme (http/https)")
-	flag.StringVar(&config.SNI, "sni", getEnvString("SNI", ""), "SNI hostname (defaults to target-host if empty)")
-	flag.StringVar(&config.LogLevel, "log-level", getEnvString("LOG_LEVEL", "info"), "Log level (debug, info, warn, error)")
-	flag.BoolVar(&config.SkipTLSVerify, "skip-tls-verify", getEnvBool("SKIP_TLS_VERIFY", false), "Skip TLS certificate verification (use with caution)")
-	flag.BoolVar(&config.EnableTLS, "enable-tls", getEnvBool("ENABLE_TLS", false), "Enable TLS/HTTPS for the proxy server")
-	flag.StringVar(&config.TLSCertFile, "tls-cert", getEnvString("TLS_CERT_FILE", "/etc/certs/tls.crt"), "Path to TLS certificate file")
-	flag.StringVar(&config.TLSKeyFile, "tls-key", getEnvString("TLS_KEY_FILE", "/etc/certs/tls.key"), "Path to TLS private key file")
-	flag.StringVar(&config.ProxyListYAML, "proxy-list", getEnvString("PROXY_LIST", ""), "YAML configuration for proxy list")
-	flag.StringVar(&config.PageTitle, "page-title", getEnvString("PAGE_TITLE", ""), "Page title for the proxy dashboard")
-	flag.StringVar(&config.SubTitle, "sub-title", getEnvString("SUB_TITLE", ""), "Subtitle for the proxy dashboard")
-	flag.StringVar(&config.PageGradient, "page-gradient", getEnvString("PAGE_GRADIENT", ""), "Page gradient for the proxy dashboard")
-	flag.StringVar(&config.PageTitleIcon, "page-title-icon", getEnvString("PAGE_TITLE_ICON", ""), "Page title icon for the proxy dashboard")
-
-	readTimeoutSec := flag.Int("read-timeout", getEnvInt("READ_TIMEOUT", 30), "Read timeout in seconds")
-	writeTimeoutSec := flag.Int("write-timeout", getEnvInt("WRITE_TIMEOUT", 30), "Write timeout in seconds")
-	idleTimeoutSec := flag.Int("idle-timeout", getEnvInt("IDLE_TIMEOUT", 120), "Idle timeout in seconds")
-
-	flag.Parse()
-
-	// Set SNI to target host if not specified
-	if config.SNI == "" {
-		config.SNI = config.TargetHost
-	}
-
-	config.ReadTimeout = time.Duration(*readTimeoutSec) * time.Second
-	config.WriteTimeout = time.Duration(*writeTimeoutSec) * time.Second
-	config.IdleTimeout = time.Duration(*idleTimeoutSec) * time.Second
-
-	// If proxy-list value is a file path, read the file contents
-	config.ProxyListYAML = resolveProxyListYAML(config.ProxyListYAML)
-
-	// Initialize random seed for icon generation
-	rand.Seed(time.Now().UnixNano())
-
-	return config
+// envNames lists the flags whose environment variable is not simply the flag
+// name in upper case with underscores (-target-host -> TARGET_HOST).
+var envNames = map[string]string{
+	"port":     "LISTEN_PORT",
+	"tls-cert": "TLS_CERT_FILE",
+	"tls-key":  "TLS_KEY_FILE",
 }
 
-// resolveProxyListYAML checks if the value is a file path and reads the file contents.
-// If the value starts with "/" or "." and the file exists, it reads the file.
-// Otherwise, it returns the value as-is (inline YAML).
-func resolveProxyListYAML(value string) string {
-	if value == "" {
-		return value
-	}
-	// Check if value looks like a file path
-	if value[0] == '/' || value[0] == '.' {
-		data, err := os.ReadFile(value)
-		if err == nil {
-			return string(data)
+// parseConfig reads the configuration. Flags win over environment variables,
+// which win over defaults. Any invalid value is an error, so that a typo in a
+// security setting can never silently fall back to a default.
+func parseConfig(args []string) (*Config, error) {
+	c := &Config{}
+	fs := flag.NewFlagSet("dyn-proxy-go", flag.ContinueOnError)
+
+	fs.IntVar(&c.ListenPort, "port", 8080, "Port to listen on")
+	fs.StringVar(&c.TargetHost, "target-host", "", "Default target host, used when no proxy list entry matches")
+	fs.IntVar(&c.TargetPort, "target-port", 443, "Port for the default target and allowed hosts")
+	fs.StringVar(&c.TargetScheme, "target-scheme", "https", "Scheme for the default target and allowed hosts (http/https)")
+	fs.StringVar(&c.SNI, "sni", "", "TLS server name for the default target (defaults to target-host)")
+	fs.BoolVar(&c.SkipTLSVerify, "skip-tls-verify", false, "Skip backend TLS certificate verification (use with caution)")
+	allowedHosts := fs.String("allowed-hosts", "", "Comma-separated hosts that clients may select with the Host header, e.g. api.example.com,*.example.org")
+	fs.BoolVar(&c.TrustForwardedHeaders, "trust-forwarded-headers", false, "Keep incoming X-Forwarded-* headers (only behind a trusted proxy)")
+	fs.BoolVar(&c.EnableTLS, "enable-tls", false, "Serve HTTPS")
+	fs.StringVar(&c.TLSCertFile, "tls-cert", "/etc/certs/tls.crt", "Path to TLS certificate file")
+	fs.StringVar(&c.TLSKeyFile, "tls-key", "/etc/certs/tls.key", "Path to TLS private key file")
+	fs.TextVar(&c.LogLevel, "log-level", slog.LevelInfo, "Log level (debug, info, warn, error)")
+	proxyList := fs.String("proxy-list", "", "Proxy list: inline YAML, or a file path starting with / or .")
+	fs.StringVar(&c.PageTitle, "page-title", "", "Dashboard title")
+	fs.StringVar(&c.SubTitle, "sub-title", "", "Dashboard subtitle")
+	fs.StringVar(&c.PageGradient, "page-gradient", "", "Dashboard gradient start color")
+	fs.StringVar(&c.PageTitleIcon, "page-title-icon", "", "Dashboard title icon")
+	readTimeout := fs.Uint("read-timeout", 30, "Read timeout in seconds")
+	writeTimeout := fs.Uint("write-timeout", 30, "Write timeout in seconds")
+	idleTimeout := fs.Uint("idle-timeout", 120, "Idle timeout in seconds")
+
+	// Apply environment variables first, so that flags override them.
+	var envErr error
+	fs.VisitAll(func(f *flag.Flag) {
+		env, ok := envNames[f.Name]
+		if !ok {
+			env = strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
 		}
-		// If file doesn't exist, treat as inline YAML
-	}
-	return value
-}
-
-// Helper functions for reading environment variables with type conversion and defaults
-
-// getEnvString returns the environment variable value or the default if not set or empty.
-func getEnvString(key, defaultValue string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return defaultValue
-}
-
-// getEnvInt returns the environment variable as an integer or the default if not set or invalid.
-func getEnvInt(key string, defaultValue int) int {
-	if value := os.Getenv(key); value != "" {
-		if intValue, err := strconv.Atoi(value); err == nil {
-			return intValue
+		if value := os.Getenv(env); value != "" {
+			if err := fs.Set(f.Name, value); err != nil {
+				envErr = errors.Join(envErr, fmt.Errorf("invalid %s %q: %w", env, value, err))
+			}
 		}
+	})
+	if envErr != nil {
+		return nil, envErr
 	}
-	return defaultValue
-}
 
-// getEnvBool returns the environment variable as a boolean or the default if not set or invalid.
-func getEnvBool(key string, defaultValue bool) bool {
-	if value := os.Getenv(key); value != "" {
-		if boolValue, err := strconv.ParseBool(value); err == nil {
-			return boolValue
+	// Flag only: it is an action, not a setting.
+	fs.BoolVar(&c.HealthCheck, "healthcheck", false, "Check that a running instance is healthy, then exit")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+
+	// Environment only: command lines are visible to other users of the machine.
+	c.BasicAuthUser = os.Getenv("BASIC_AUTH_USER")
+	c.BasicAuthPassword = os.Getenv("BASIC_AUTH_PASSWORD")
+
+	c.ReadTimeout = time.Duration(*readTimeout) * time.Second
+	c.WriteTimeout = time.Duration(*writeTimeout) * time.Second
+	c.IdleTimeout = time.Duration(*idleTimeout) * time.Second
+
+	for _, host := range strings.Split(*allowedHosts, ",") {
+		if host = normalizeHostname(strings.TrimSpace(host)); host != "" {
+			c.AllowedHosts = append(c.AllowedHosts, host)
 		}
 	}
-	return defaultValue
+
+	yamlContent, err := readProxyList(*proxyList)
+	if err != nil {
+		return nil, err
+	}
+	if c.ProxyList, err = parseProxyList(yamlContent); err != nil {
+		return nil, err
+	}
+	return c, c.validate()
+}
+
+func (c *Config) validate() error {
+	if c.ListenPort < 1 || c.ListenPort > 65535 {
+		return fmt.Errorf("listen port %d is out of range", c.ListenPort)
+	}
+	if c.TargetPort < 1 || c.TargetPort > 65535 {
+		return fmt.Errorf("target port %d is out of range", c.TargetPort)
+	}
+	if c.TargetScheme != "http" && c.TargetScheme != "https" {
+		return fmt.Errorf("target scheme must be http or https, not %q", c.TargetScheme)
+	}
+	if _, err := netip.ParseAddr(c.TargetHost); err != nil && strings.ContainsAny(c.TargetHost, ":/?#@ ") {
+		return fmt.Errorf("target host %q must be a plain hostname, without scheme, port or path", c.TargetHost)
+	}
+	for _, host := range c.AllowedHosts {
+		name := strings.TrimPrefix(host, "*.")
+		if _, err := netip.ParseAddr(name); err != nil && host != "*" && strings.ContainsAny(name, "*:/?#@ ") {
+			return fmt.Errorf("allowed host %q must be a plain hostname, *.domain or *", host)
+		}
+	}
+	if (c.BasicAuthUser == "") != (c.BasicAuthPassword == "") {
+		return errors.New("BASIC_AUTH_USER and BASIC_AUTH_PASSWORD must be set together")
+	}
+	return nil
+}
+
+// readProxyList returns the proxy list YAML. A value starting with "/" or "."
+// is a file path; anything else is inline YAML.
+func readProxyList(value string) (string, error) {
+	if !strings.HasPrefix(value, "/") && !strings.HasPrefix(value, ".") {
+		return value, nil
+	}
+	data, err := os.ReadFile(value)
+	if err != nil {
+		return "", fmt.Errorf("failed to read proxy list: %w", err)
+	}
+	return string(data), nil
 }
